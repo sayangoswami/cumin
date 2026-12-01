@@ -149,6 +149,31 @@ struct Index {
     [[nodiscard]] params_t params() const { return ix.p; }
 };
 
+/** dyn_index_t::coverage_t for Python. */
+struct Coverage {
+    u4 n_records = 0;
+    float best_score = 0.0f;
+    i8 best_window = -1;
+    char strand = '+';
+    u4 n_anchors = 0;
+    std::vector<u4> records;
+    std::vector<float> scores;
+    std::vector<u4> windows;
+    std::vector<u4> counts;
+    u4 depth_max = 0;
+    u4 depth_best = 0;
+    u4 repeat_pairs = 0;
+    u4 depth_repeat_min = 0;
+
+    Coverage() = default;
+    explicit Coverage(dyn_index_t::coverage_t &&c):
+        n_records(c.n_records), best_score(c.best_score), best_window(c.best_window), strand(c.strand),
+        n_anchors(c.n_anchors), records(std::move(c.records)), scores(std::move(c.scores)),
+        windows(std::move(c.windows)), counts(std::move(c.counts)), depth_max(c.depth_max),
+        depth_best(c.depth_best), repeat_pairs(c.repeat_pairs),
+        depth_repeat_min(c.depth_repeat_min) {}
+};
+
 /**
  * Index that grows during a run (see dyn_index_t): `variant` is "lsm",
  * "tiered" or "lsm-tiered". By default add_record() first queries the
@@ -158,7 +183,8 @@ struct DynamicIndex {
     dyn_index_t ix;
 
     static dyn_params_t make_dparams(const std::string &variant, size_t buffer, u4 ratio, u4 max_occ, float threshold,
-                                     u4 check_bp, bool skip_mapped, size_t chunk) {
+                                     u4 check_bp, bool skip_mapped, size_t chunk, bool counters, float count_tau,
+                                     u4 count_mode, u4 min_votes, bool repeat_aware) {
         dyn_params_t dp;
         dp.variant = parse_dyn_variant(variant);
         dp.buffer = buffer;
@@ -168,13 +194,20 @@ struct DynamicIndex {
         dp.check_bp = check_bp;
         dp.skip_mapped = skip_mapped;
         dp.chunk = chunk;
+        dp.counters = counters;
+        dp.count_tau = count_tau;
+        dp.count_mode = count_mode;
+        dp.min_votes = min_votes;
+        dp.repeat_aware = repeat_aware;
         return dp;
     }
 
     DynamicIndex(u4 k, u4 s, u4 t, u4 downsample, u4 win, u4 overlap, const std::string &variant, size_t buffer,
-                 u4 ratio, u4 max_occ, float threshold, u4 check_bp, bool skip_mapped, size_t chunk):
+                 u4 ratio, u4 max_occ, float threshold, u4 check_bp, bool skip_mapped, size_t chunk,
+                 bool counters, float count_tau, u4 count_mode, u4 min_votes, bool repeat_aware):
         ix(params_t(k, s, t, downsample, win, 100.0f, true, overlap),
-           make_dparams(variant, buffer, ratio, max_occ, threshold, check_bp, skip_mapped, chunk)) {}
+           make_dparams(variant, buffer, ratio, max_occ, threshold, check_bp, skip_mapped, chunk, counters,
+                        count_tau, count_mode, min_votes, repeat_aware)) {}
 
     bool add_record(const std::string &name, const std::string &seq, py::object skip_mapped) {
         bool skip = skip_mapped.is_none() ? ix.dp.skip_mapped : skip_mapped.cast<bool>();
@@ -218,6 +251,39 @@ struct DynamicIndex {
         for (size_t i = 0; i < results.size(); ++i)
             responses.emplace_back(std::move(ids[i]), QueryResult(results[i]));
         return QueryResponseGenerator(std::move(responses));
+    }
+
+    // tau < 0 means the index's threshold
+    [[nodiscard]] float tau_or_default(float tau) const { return tau < 0 ? ix.dp.threshold : tau; }
+
+    Coverage coverage(const std::string &seq, float tau) { return Coverage(ix.coverage(seq, tau_or_default(tau))); }
+
+    std::vector<Coverage> coverage_batch(const py::list &seqs, float tau) {
+        auto v = to_strings(seqs);
+        float t = tau_or_default(tau);
+        std::vector<dyn_index_t::coverage_t> results;
+        {
+            py::gil_scoped_release release;
+            results = ix.coverage_batch(v, t);
+        }
+        std::vector<Coverage> out;
+        out.reserve(results.size());
+        for (auto &r: results) out.emplace_back(std::move(r));
+        return out;
+    }
+
+    std::vector<Coverage> decide_coverage(const py::list &seqs, float tau) {
+        auto v = to_strings(seqs);
+        float t = tau_or_default(tau);
+        std::vector<dyn_index_t::coverage_t> results;
+        {
+            py::gil_scoped_release release;
+            results = ix.decide_coverage(v, t);
+        }
+        std::vector<Coverage> out;
+        out.reserve(results.size());
+        for (auto &r: results) out.emplace_back(std::move(r));
+        return out;
     }
 
     [[nodiscard]] bool is_mapped(const QueryResult &r) const { return r.score > ix.dp.threshold; }
@@ -305,13 +371,36 @@ PYBIND11_MODULE(_core, m) {
             .def_property_readonly("p", &Index::params)
             .def("__repr__", &Index::params_str);
 
+    py::class_<Coverage>(m, "Coverage")
+            .def(py::init<>())
+            .def_readonly("n_records", &Coverage::n_records)
+            .def_readonly("best_score", &Coverage::best_score)
+            .def_readonly("best_window", &Coverage::best_window)
+            .def_readonly("strand", &Coverage::strand)
+            .def_readonly("n_anchors", &Coverage::n_anchors)
+            .def_readonly("records", &Coverage::records)
+            .def_readonly("scores", &Coverage::scores)
+            .def_readonly("windows", &Coverage::windows)
+            .def_readonly("counts", &Coverage::counts)
+            .def_readonly("depth_max", &Coverage::depth_max)
+            .def_readonly("depth_best", &Coverage::depth_best)
+            .def_readonly("repeat_pairs", &Coverage::repeat_pairs)
+            .def_readonly("depth_repeat_min", &Coverage::depth_repeat_min)
+            .def("__repr__", [](const Coverage &c) {
+                char buf[128];
+                snprintf(buf, sizeof(buf), "Coverage(n_records=%u, depth_max=%u, best_score=%.3f, strand=%c)",
+                         c.n_records, c.depth_max, c.best_score, c.strand);
+                return std::string(buf);
+            });
+
     py::class_<DynamicIndex>(m, "DynamicIndex")
-            .def(py::init<u4, u4, u4, u4, u4, u4, std::string, size_t, u4, u4, float, u4, bool, size_t>(),
+            .def(py::init<u4, u4, u4, u4, u4, u4, std::string, size_t, u4, u4, float, u4, bool, size_t, bool, float, u4, u4, bool>(),
                  py::arg("k") = 15, py::arg("s") = 8, py::arg("t") = 0, py::arg("downsample") = 2,
                  py::arg("win") = 4000, py::arg("overlap") = 2, py::arg("variant") = "lsm",
                  py::arg("buffer") = 1 << 20, py::arg("ratio") = 2, py::arg("max_occ") = 0,
                  py::arg("threshold") = 0.15f, py::arg("check_bp") = 360, py::arg("skip_mapped") = true,
-                 py::arg("chunk") = 32'000'000)
+                 py::arg("chunk") = 32'000'000, py::arg("counters") = false, py::arg("count_tau") = 0.15f,
+                 py::arg("count_mode") = 1, py::arg("min_votes") = 0, py::arg("repeat_aware") = false)
             .def("add_record", &DynamicIndex::add_record, py::arg("name"), py::arg("seq"),
                  py::arg("skip_mapped") = py::none(),
                  "Add a sequence; returns whether it was added. skip_mapped=None uses the index default.")
@@ -320,6 +409,16 @@ PYBIND11_MODULE(_core, m) {
             .def("decide", &DynamicIndex::decide, py::arg("seqs"),
                  "query_batch over each sequence's first check_bp bases")
             .def("is_mapped", &DynamicIndex::is_mapped, py::arg("result"))
+            .def("coverage", &DynamicIndex::coverage, py::arg("seq"), py::arg("tau") = -1.0f,
+                 "Distinct indexed records with a window scoring > tau (default: the index threshold)")
+            .def("coverage_batch", &DynamicIndex::coverage_batch, py::arg("seqs"), py::arg("tau") = -1.0f)
+            .def("decide_coverage", &DynamicIndex::decide_coverage, py::arg("seqs"), py::arg("tau") = -1.0f,
+                 "coverage_batch over each sequence's first check_bp bases")
+            .def("record_name", [](const DynamicIndex &d, u4 r) { return d.ix.record_name(r); }, py::arg("record"))
+            .def("window_count", [](const DynamicIndex &d, u8 w) { return d.ix.window_count(w); }, py::arg("window"))
+            .def_property_readonly("count_s", [](const DynamicIndex &d) { return d.ix.count_s; })
+            .def("repeat_partners", [](const DynamicIndex &d, u4 r) { return d.ix.repeat_partners(r); }, py::arg("record"))
+            .def_property_readonly("n_repeat_matches", [](const DynamicIndex &d) { return d.ix.n_repeat_matches; })
             .def("query_stream", &DynamicIndex::query_stream, py::arg("reads"))
             .def("window_locus", &DynamicIndex::window_locus, py::arg("wid"))
             .def("nbytes", [](const DynamicIndex &d) { return d.ix.nbytes(); })

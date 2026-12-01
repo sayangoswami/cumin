@@ -75,6 +75,16 @@ struct heavyhitter_ht_t {
         bump(key, ++overflow_map[key]);
     }
 
+    /** Visit every (key, count) inserted since the last reset(). */
+    template <typename F>
+    void for_each(F &&f) const {
+        if (overflowed) {
+            for (auto &kv: overflow_map) f(kv.first, kv.second);
+        } else {
+            for (u4 i = 0; i < n; ++i) f(keys[i], counts[i]);
+        }
+    }
+
     void reset() {
         n = 0;
         if (overflowed) {
@@ -240,6 +250,12 @@ struct window_table_t {
                       (unsigned long long)n_windows);
         extend_weights(base, nwin);
         return base;
+    }
+
+    /** Window id -> index of the record it belongs to (padding windows included). */
+    [[nodiscard]] u4 record_of(u8 wid) const {
+        size_t r = (size_t)(std::upper_bound(first.begin(), first.end(), wid) - first.begin());
+        return (u4)(r == 0 ? 0 : r - 1);
     }
 
     /** Window id -> (record name, window start bp). */
